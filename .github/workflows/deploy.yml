@@ -1,0 +1,70 @@
+name: Déploiement API
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploiement-api
+  cancel-in-progress: false
+
+jobs:
+  deployer:
+    runs-on: ubuntu-latest
+    env:
+      SSH_HOTE: ${{ secrets.VPS_HOST }}
+      SSH_UTILISATEUR: ${{ secrets.VPS_USER }}
+      SSH_PORT: ${{ secrets.VPS_PORT || '22' }}
+      # Lu par « sshpass -e »
+      SSHPASS: ${{ secrets.VPS_PASSWORD }}
+      DESTINATION: /var/www/sikarh/api
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Installation
+        run: npm ci
+
+      - name: Vérification TypeScript
+        run: npm run typecheck
+
+      - name: Compilation
+        run: npm run build
+
+      - name: Connexion SSH (mot de passe)
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq sshpass
+          install -m 700 -d ~/.ssh
+          ssh-keyscan -p "$SSH_PORT" -H "$SSH_HOTE" >> ~/.ssh/known_hosts
+          echo "SSH=sshpass -e ssh -p $SSH_PORT -o PubkeyAuthentication=no -o PreferredAuthentications=password,keyboard-interactive" >> "$GITHUB_ENV"
+
+      - name: Envoi des fichiers
+        run: |
+          # dist/ remplacé entièrement ; .env et node_modules du serveur ne sont jamais touchés
+          rsync -az --delete -e "$SSH" dist/ "$SSH_UTILISATEUR@$SSH_HOTE:$DESTINATION/dist/"
+          rsync -az -e "$SSH" package.json package-lock.json ecosystem.config.cjs "$SSH_UTILISATEUR@$SSH_HOTE:$DESTINATION/"
+
+      - name: Dépendances, migrations, redémarrage
+        run: |
+          $SSH "$SSH_UTILISATEUR@$SSH_HOTE" "DESTINATION=$DESTINATION bash -se" <<'SCRIPT'
+          set -euo pipefail
+          cd "$DESTINATION"
+          test -f .env || { echo "✘ $DESTINATION/.env absent : créez-le sur le serveur (voir DEPLOIEMENT.txt)"; exit 1; }
+          npm ci --omit=dev --no-audit --no-fund
+          node dist/creer-base.js
+          node dist/migrer.js appliquer
+          pm2 startOrReload ecosystem.config.cjs --update-env
+          pm2 save
+          for i in $(seq 1 15); do
+            if curl -fsS http://127.0.0.1:4000/api/sante; then echo; echo "✔ API en ligne"; exit 0; fi
+            sleep 2
+          done
+          echo "✘ L'API ne répond pas. Derniers journaux :"
+          pm2 logs sikarh-api --lines 40 --nostream
+          exit 1
+          SCRIPT
